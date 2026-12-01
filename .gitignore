@@ -10,12 +10,15 @@ node_modules
 .pnp
 .pnp.js
 
-# Local env files
+# Local env files and secrets (LLE-20624)
 .env
-.env.local
-.env.development.local
-.env.test.local
-.env.production.local
+.env.*
+!.env.example
+!.env.*.example
+*.key
+credentials.json
+service-account*.json
+.vercel-credentials
 
 # Testing
 coverage
