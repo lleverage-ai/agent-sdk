@@ -6,7 +6,7 @@
  * @packageDocumentation
  */
 
-import type { HookCallback, HookMatcher, HookRegistration } from "../types.js";
+import type { HookCallback, HookMatcher, HookRegistration, ToolHookScope } from "../types.js";
 import type { MiddlewareContext, MiddlewareContextResult } from "./types.js";
 
 /**
@@ -55,17 +55,26 @@ export function createMiddlewareContext(): MiddlewareContextResult {
   const customHooks: Record<string, HookCallback[]> = {};
 
   /**
-   * Helper to add a tool hook with optional matcher.
+   * Helper to add a tool hook with optional matcher and scope.
    */
-  function addToolHook(storage: HookMatcher[], callback: HookCallback, matcher?: string): void {
-    // Find existing matcher or create new one
-    const existingMatcher = storage.find((m) => m.matcher === matcher);
+  function addToolHook(
+    storage: HookMatcher[],
+    callback: HookCallback,
+    matcher?: string,
+    scope?: ToolHookScope,
+  ): void {
+    const normalizedScope = scope ?? "all";
+    // Find existing matcher with same pattern and scope, or create a new one
+    const existingMatcher = storage.find(
+      (m) => m.matcher === matcher && (m.scope ?? "all") === normalizedScope,
+    );
     if (existingMatcher) {
       existingMatcher.hooks.push(callback);
     } else {
       storage.push({
         matcher,
         hooks: [callback],
+        ...(scope !== undefined ? { scope } : {}),
       });
     }
   }
@@ -87,16 +96,28 @@ export function createMiddlewareContext(): MiddlewareContextResult {
       generationRetryDecision.push(callback);
     },
 
-    onPreToolUse(callback: HookCallback, matcher?: string): void {
-      addToolHook(preToolUse, callback, matcher);
+    onPreToolUse(
+      callback: HookCallback,
+      matcher?: string,
+      options?: { scope?: ToolHookScope },
+    ): void {
+      addToolHook(preToolUse, callback, matcher, options?.scope);
     },
 
-    onPostToolUse(callback: HookCallback, matcher?: string): void {
-      addToolHook(postToolUse, callback, matcher);
+    onPostToolUse(
+      callback: HookCallback,
+      matcher?: string,
+      options?: { scope?: ToolHookScope },
+    ): void {
+      addToolHook(postToolUse, callback, matcher, options?.scope);
     },
 
-    onPostToolUseFailure(callback: HookCallback, matcher?: string): void {
-      addToolHook(postToolUseFailure, callback, matcher);
+    onPostToolUseFailure(
+      callback: HookCallback,
+      matcher?: string,
+      options?: { scope?: ToolHookScope },
+    ): void {
+      addToolHook(postToolUseFailure, callback, matcher, options?.scope);
     },
 
     onPreCompact(callback: HookCallback): void {

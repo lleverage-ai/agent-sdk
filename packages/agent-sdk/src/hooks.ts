@@ -14,7 +14,26 @@ import type {
   HookOutput,
   HookRegistration,
   ToolHookRegistration,
+  ToolHookScope,
 } from "./types.js";
+
+/**
+ * Optional metadata forwarded when invoking tool hooks.
+ *
+ * @category Hooks
+ */
+export type HookInvocationOptions = {
+  /**
+   * Mark this hook invocation as originating from a nested proxied tool call
+   * (e.g. `agent.executeNestedToolCall`). Hooks with `scope: "outer-only"` are
+   * skipped when `true`.
+   */
+  isNestedCall?: boolean;
+  /** Tool call ID of the enclosing outer tool call, if provided. */
+  parentToolCallId?: string;
+  /** Optional abort signal linked to the hook context's `signal`. */
+  signal?: AbortSignal;
+};
 
 // =============================================================================
 // Unified Hook System with Matchers
@@ -106,8 +125,10 @@ export async function invokeHooksWithTimeout(
   agent: Agent,
   timeout = 60000,
   retryAttempt = 0,
+  invocationOptions?: HookInvocationOptions,
 ): Promise<HookOutput[]> {
-  const callerSignal = input.hook_event_name === "PostGenerate" ? input.options?.signal : undefined;
+  const callerSignal =
+    input.hook_event_name === "PostGenerate" ? input.options?.signal : invocationOptions?.signal;
   const ownerSignal = input.hook_event_name === "PostGenerate" ? getOwnedTaskSignal() : undefined;
   const generationSignal =
     callerSignal && ownerSignal && callerSignal !== ownerSignal
@@ -148,6 +169,10 @@ export async function invokeHooksWithTimeout(
       signal: abortController.signal,
       agent,
       retryAttempt,
+      ...(invocationOptions?.isNestedCall ? { isNestedCall: true } : {}),
+      ...(invocationOptions?.parentToolCallId !== undefined
+        ? { parentToolCallId: invocationOptions.parentToolCallId }
+        : {}),
     };
 
     const results = await Promise.all(
@@ -235,13 +260,25 @@ export async function invokeMatchingHooks(
   input: HookInput,
   toolUseId: string,
   agent: Agent,
+  invocationOptions?: HookInvocationOptions,
 ): Promise<HookOutput[]> {
   const allOutputs: HookOutput[] = [];
 
   for (const matcher of normalizeToolHookRegistrations(matchers)) {
+    if (invocationOptions?.isNestedCall && matcher.scope === "outer-only") {
+      continue;
+    }
     if (matchesToolName(toolName, matcher.matcher)) {
       const timeout = matcher.timeout ?? 60000;
-      const outputs = await invokeHooksWithTimeout(matcher.hooks, input, toolUseId, agent, timeout);
+      const outputs = await invokeHooksWithTimeout(
+        matcher.hooks,
+        input,
+        toolUseId,
+        agent,
+        timeout,
+        0,
+        invocationOptions,
+      );
       allOutputs.push(...outputs);
     }
   }
@@ -257,6 +294,7 @@ function normalizeToolHookRegistrations(matchers: ToolHookRegistration[]): HookM
           matcher: matcher.matcher,
           hooks: [matcher.callback],
           timeout: matcher.timeout,
+          ...(matcher.scope !== undefined ? { scope: matcher.scope } : {}),
         },
   );
 }
@@ -528,12 +566,19 @@ export function createToolHook(
      * @defaultValue 60000 (60 seconds)
      */
     timeout?: number;
+    /**
+     * Controls whether this hook runs on both top-level and nested tool calls
+     * (`"all"`, default) or only on outer top-level calls (`"outer-only"`).
+     * @defaultValue "all"
+     */
+    scope?: ToolHookScope;
   } = {},
 ): HookMatcher {
   return {
     matcher: options.matcher,
     hooks: [callback],
     timeout: options.timeout,
+    ...(options.scope !== undefined ? { scope: options.scope } : {}),
   };
 }
 
