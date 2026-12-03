@@ -77,6 +77,7 @@
  * @internal
  */
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { Tool, ToolExecutionOptions, ToolSet } from "ai";
 import {
   asSchema,
@@ -1102,6 +1103,15 @@ export function wrapToolsWithStreamingContext(
 // =============================================================================
 
 /**
+ * Tracks active `wrapToolCall` wrappers along the current async execution tree
+ * so nested tool calls (`executeNestedToolCall`) invoked from inside an outer
+ * tool do not re-enter the same non-re-entrant host wrapper and deadlock.
+ *
+ * @internal
+ */
+const activeCallWrappers = new AsyncLocalStorage<Set<ToolCallWrapper>>();
+
+/**
  * Hands each tool call to the host's `wrapToolCall` before the rest of the
  * pipeline runs.
  *
@@ -1113,6 +1123,12 @@ export function wrapToolsWithStreamingContext(
  * while it waited rejects with the abort reason and never enters the inner
  * layers. Rejections from the inner layers pass through unchanged. With no
  * wrapper, the input is returned unchanged.
+ *
+ * Re-entrancy: if the current async context is already executing inside `run()`
+ * of this same `wrapToolCall` instance (for example, an outer `execute` tool
+ * awaiting `agent.executeNestedToolCall`), the nested call runs directly under
+ * its ancestor's ownership instead of re-entering the wrapper and deadlocking
+ * serialising queues. Independent calls still enter the wrapper normally.
  *
  * @internal
  */
@@ -1135,13 +1151,25 @@ export function wrapToolsWithCallWrapper(
     wrapped[name] = {
       ...tool,
       execute: async (input: unknown, options: ToolExecutionOptions<unknown>) => {
+        const active = activeCallWrappers.getStore();
+        if (active?.has(wrapToolCall)) {
+          for (const signal of [requestSignal, options?.abortSignal]) {
+            if (signal?.aborted) throw cancelledBeforeStart(signal, name);
+          }
+          return originalExecute.call(tool, input, options);
+        }
+
         let started: Promise<unknown> | undefined;
         const run = (): Promise<unknown> => {
           started ??= (async () => {
             for (const signal of [requestSignal, options?.abortSignal]) {
               if (signal?.aborted) throw cancelledBeforeStart(signal, name);
             }
-            return originalExecute.call(tool, input, options);
+            const nextActive = new Set(active);
+            nextActive.add(wrapToolCall);
+            return activeCallWrappers.run(nextActive, () =>
+              originalExecute.call(tool, input, options),
+            );
           })();
           return started;
         };
@@ -1182,17 +1210,44 @@ function serializeToolInputForError(input: unknown): string {
   }
 }
 
+function isAsyncIterable(value: unknown): value is AsyncIterable<unknown> {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    Symbol.asyncIterator in value &&
+    typeof Reflect.get(value, Symbol.asyncIterator) === "function"
+  );
+}
+
+/**
+ * Awaits a tool's `execute()` return value and exhausts any `AsyncIterable`
+ * streaming output, returning the final yielded value.
+ *
+ * @internal
+ */
+export async function resolveToolExecuteOutput(result: unknown): Promise<unknown> {
+  const awaited: unknown = await result;
+  if (!isAsyncIterable(awaited)) {
+    return awaited;
+  }
+  let last: unknown;
+  for await (const part of awaited) {
+    last = part;
+  }
+  return last;
+}
+
 async function validateNestedToolInput(
   toolName: string,
   toolDef: Tool,
   input: unknown,
-): Promise<unknown> {
+): Promise<{ value: unknown; validated: boolean }> {
   if (!toolDef.inputSchema) {
-    return input;
+    return { value: input, validated: false };
   }
   const schema = asSchema(toolDef.inputSchema);
   if (!schema.validate) {
-    return input;
+    return { value: input, validated: false };
   }
 
   let validationResult:
@@ -1216,7 +1271,7 @@ async function validateNestedToolInput(
     });
   }
 
-  return validationResult.value;
+  return { value: validationResult.value, validated: true };
 }
 
 function isToolDeniedError(error: unknown): boolean {
@@ -1647,6 +1702,77 @@ export function createToolPipeline(deps: ToolPipelineDeps): ToolPipeline {
           if (execOptions.abortSignal?.aborted) {
             throw cancelledBeforeStart(execOptions.abortSignal, canonicalToolName);
           }
+
+          // Enforce tool-level `needsApproval` when `canUseTool` is not overriding it
+          // (top-level calls rely on the AI SDK evaluating `tool.needsApproval`).
+          if (!options.canUseTool && target.tool.needsApproval) {
+            const requiresApproval =
+              typeof target.tool.needsApproval === "function"
+                ? await target.tool.needsApproval(validatedInput, {
+                    toolCallId: execOptions.toolCallId,
+                    messages: execOptions.messages,
+                    context: execOptions.context,
+                  })
+                : target.tool.needsApproval === true;
+            if (workflowGate) {
+              throwIfWorkflowCallCancelled(workflowGate, execOptions.abortSignal);
+            }
+            if (execOptions.abortSignal?.aborted) {
+              throw cancelledBeforeStart(execOptions.abortSignal, canonicalToolName);
+            }
+            if (requiresApproval) {
+              const callId = execOptions.toolCallId;
+              const pendingResponse = pendingResponses.get(callId);
+              if (pendingResponse !== undefined) {
+                const decision = pendingResponse as { approved?: boolean; reason?: string };
+                if (decision.approved === false) {
+                  throw new ToolExecutionError(
+                    `Tool "${canonicalToolName}" was denied by user${decision.reason ? `: ${decision.reason}` : ""}`,
+                    {
+                      toolName: canonicalToolName,
+                      toolInput: validatedInput,
+                      metadata: {
+                        permissionMode: getPermissionMode(),
+                        decision: "deny",
+                        toolUseId: callId,
+                        reason: decision.reason,
+                      },
+                    },
+                  );
+                }
+                if (decision.approved !== true) {
+                  throw new CodeModeInnerInterruptSignal({
+                    data: { toolName: canonicalToolName, args: validatedInput },
+                    toolCallId: callId,
+                    canonicalToolName,
+                    interruptType: "approval",
+                  });
+                }
+              } else {
+                const legacyDecision = approvalDecisions.get(callId);
+                if (legacyDecision === false) {
+                  throw new ToolExecutionError(`Tool "${canonicalToolName}" was denied by user`, {
+                    toolName: canonicalToolName,
+                    toolInput: validatedInput,
+                    metadata: {
+                      permissionMode: getPermissionMode(),
+                      decision: "deny",
+                      toolUseId: callId,
+                    },
+                  });
+                }
+                if (legacyDecision !== true) {
+                  throw new CodeModeInnerInterruptSignal({
+                    data: { toolName: canonicalToolName, args: validatedInput },
+                    toolCallId: callId,
+                    canonicalToolName,
+                    interruptType: "approval",
+                  });
+                }
+              }
+            }
+          }
+
           if (params.onBeforeExecute) {
             await params.onBeforeExecute({
               canonicalToolName,
@@ -1658,7 +1784,9 @@ export function createToolPipeline(deps: ToolPipelineDeps): ToolPipeline {
               throw cancelledBeforeStart(execOptions.abortSignal, canonicalToolName);
             }
           }
-          return originalExecute.call(target.tool, validatedInput, execOptions);
+          return resolveToolExecuteOutput(
+            originalExecute.call(target.tool, validatedInput, execOptions),
+          );
         },
       };
 
@@ -1696,7 +1824,8 @@ export function createToolPipeline(deps: ToolPipelineDeps): ToolPipeline {
         innerTool = permissionWrapped[canonicalToolName]!;
       }
 
-      // Input schema validation (runs after PreToolUse hooks so transformed input is validated)
+      // Input schema validation (runs after PreToolUse hooks so transformed input is validated,
+      // then re-authorises schema-parsed/defaulted/coerced inputs through the workflow gate).
       const innerExecute = innerTool.execute!;
       const validatedTool: Tool = {
         ...innerTool,
@@ -1704,11 +1833,21 @@ export function createToolPipeline(deps: ToolPipelineDeps): ToolPipeline {
           if (execOptions.abortSignal?.aborted) {
             throw cancelledBeforeStart(execOptions.abortSignal, canonicalToolName);
           }
-          const validatedInput = await validateNestedToolInput(
+          const { value: validatedInput, validated } = await validateNestedToolInput(
             canonicalToolName,
             target.tool,
             rawInput,
           );
+          if (workflowGate && validated) {
+            await authorizeWorkflowToolAndTarget(workflowGate, {
+              toolName: canonicalToolName,
+              toolInput: validatedInput,
+              toolCallId: execOptions.toolCallId,
+              sessionId,
+              stage: "transformed-input",
+              signal: execOptions.abortSignal,
+            });
+          }
           return innerExecute.call(innerTool, validatedInput, execOptions);
         },
       };

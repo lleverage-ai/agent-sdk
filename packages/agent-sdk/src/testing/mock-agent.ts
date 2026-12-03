@@ -18,6 +18,7 @@ import { NoSuchToolError } from "ai";
 import {
   CodeModeInnerInterruptSignal,
   isCodeModeInnerInterruptSignal,
+  resolveToolExecuteOutput,
 } from "../agent/tool-pipeline.js";
 import type { BackendProtocol } from "../backend.js";
 import type { AgentState } from "../backends/state.js";
@@ -626,7 +627,9 @@ export function createMockAgent(options: MockAgentOptions = {}): MockAgent {
           ...(params.signal ? { abortSignal: params.signal } : {}),
           interrupt,
         };
-        const output: unknown = await targetTool.execute(params.input, execOptions);
+        const output = await resolveToolExecuteOutput(
+          targetTool.execute(params.input, execOptions),
+        );
         return { status: "completed", output, toolCallId, canonicalToolName };
       } catch (error) {
         if (isCodeModeInnerInterruptSignal(error)) {

@@ -19,6 +19,7 @@ import {
   ToolPermissionDeniedError,
   ValidationError,
 } from "../src/index.js";
+import { createMockAgent } from "../src/testing/index.js";
 
 const mockGenerateText = vi.hoisted(() => vi.fn());
 
@@ -1214,6 +1215,412 @@ describe("agent.executeNestedToolCall", () => {
       expect(wrappedCalls).toEqual([
         { toolName: "step", toolCallId: "outer_w:cm:9", input: { n: 7 } },
       ]);
+    });
+
+    it("is re-entrant under a serialising wrapToolCall so outer tools awaiting nested calls never deadlock while top-level order is preserved", async () => {
+      const timeline: string[] = [];
+      let tail: Promise<unknown> = Promise.resolve();
+      const serialisingWrapper = vi.fn(
+        (
+          call: { toolName: string; toolCallId: string; input: unknown },
+          run: () => Promise<unknown>,
+        ) => {
+          timeline.push(`wrap:enter:${call.toolName}`);
+          const result = tail.then(
+            () => run(),
+            () => run(),
+          );
+          tail = result.catch(() => undefined);
+          return result;
+        },
+      );
+
+      let agentRef!: ReturnType<typeof createAgent>;
+      agentRef = createAgent({
+        model: createMockModel(),
+        wrapToolCall: serialisingWrapper,
+        tools: {
+          outer_exec: tool({
+            description: "Outer code mode tool",
+            inputSchema: z.object({}),
+            execute: async (_input, options) => {
+              timeline.push("outer:start");
+              const nested = await agentRef.executeNestedToolCall({
+                canonicalToolName: "inner_work",
+                input: { x: 1 },
+                toolCallId: `${options.toolCallId}:cm:1`,
+                parentToolCallId: options.toolCallId,
+              });
+              timeline.push("outer:end");
+              return nested;
+            },
+          }),
+          inner_work: tool({
+            description: "Inner tool called by outer_exec",
+            inputSchema: z.object({ x: z.number() }),
+            execute: async ({ x }) => {
+              timeline.push(`inner:${x}`);
+              return { doubled: x * 2 };
+            },
+          }),
+          sibling: tool({
+            description: "Top-level sibling tool in the same step",
+            inputSchema: z.object({}),
+            execute: async () => {
+              timeline.push("sibling:run");
+              return "sibling-ok";
+            },
+          }),
+        },
+      });
+
+      mockGenerateText.mockImplementationOnce(async (params: { tools: Record<string, any> }) => {
+        // Start both top-level calls concurrently in the same step (just like AI SDK does)
+        const p1 = params.tools.outer_exec.execute(
+          {},
+          { toolCallId: "top_outer", messages: [], context: undefined },
+        );
+        const p2 = params.tools.sibling.execute(
+          {},
+          { toolCallId: "top_sibling", messages: [], context: undefined },
+        );
+        const [r1, r2] = await Promise.all([p1, p2]);
+        return {
+          text: JSON.stringify({ r1, r2 }),
+          finishReason: "stop",
+          usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+          steps: [],
+          response: { messages: [] },
+        };
+      });
+
+      const genRes = await agentRef.generate({ prompt: "run" });
+      expect(genRes.status).toBe("complete");
+
+      // Both top-level calls entered the wrapper, nested call did NOT re-enter it,
+      // and sibling strictly waited for outer_exec + inner_work to finish first.
+      expect(timeline).toEqual([
+        "wrap:enter:outer_exec",
+        "wrap:enter:sibling",
+        "outer:start",
+        "inner:1",
+        "outer:end",
+        "sibling:run",
+      ]);
+      expect(serialisingWrapper).toHaveBeenCalledTimes(2);
+    });
+
+    it("honours boolean and functional tool-level needsApproval after workflow gating and before execution", async () => {
+      const executeAlwaysSpy = vi.fn(async () => "should-not-run");
+      const executeConditionalSpy = vi.fn(async ({ dangerous }: { dangerous: boolean }) => ({
+        ran: true,
+        dangerous,
+      }));
+      const beforeSpy = vi.fn();
+      const failureHookSpy = vi.fn();
+      const needsApprovalPredicate = vi.fn(
+        async (input: { dangerous: boolean }) => input.dangerous,
+      );
+      const gateAuthorize = vi.fn(async ({ toolName }: { toolName: string }) =>
+        toolName === "gate_blocked_approval"
+          ? ({ decision: "deny", reason: "Blocked before approval" } as const)
+          : ({ decision: "allow" } as const),
+      );
+      const blockedNeedsApproval = vi.fn(() => true);
+
+      const agent = createAgent({
+        model: createMockModel(),
+        workflowExecutionGate: { version: 1, authorize: gateAuthorize },
+        hooks: {
+          PostToolUseFailure: [{ callback: failureHookSpy }],
+        },
+        tools: {
+          always_confirm: tool({
+            description: "Always requires approval",
+            inputSchema: z.object({ resource: z.string() }),
+            needsApproval: true,
+            execute: executeAlwaysSpy,
+          }),
+          conditional_confirm: tool({
+            description: "Conditionally requires approval",
+            inputSchema: z.object({ dangerous: z.boolean() }),
+            needsApproval: needsApprovalPredicate,
+            execute: executeConditionalSpy,
+          }),
+          never_confirm: tool({
+            description: "Explicitly does not need approval",
+            inputSchema: z.object({ v: z.string() }),
+            needsApproval: false,
+            execute: async ({ v }) => `ok:${v}`,
+          }),
+          gate_blocked_approval: tool({
+            description: "Denied by workflow gate before needsApproval",
+            inputSchema: z.object({}),
+            needsApproval: blockedNeedsApproval,
+            execute: executeAlwaysSpy,
+          }),
+        },
+      });
+
+      // 1. Boolean needsApproval: true -> local approval interrupt, body & onBeforeExecute skipped, no failure hook
+      const alwaysRes = await agent.executeNestedToolCall({
+        canonicalToolName: "always_confirm",
+        input: { resource: "db" },
+        toolCallId: "exec_appr:cm:1",
+        onBeforeExecute: beforeSpy,
+      });
+      expect(alwaysRes).toEqual({
+        status: "interrupted",
+        interruptData: { toolName: "always_confirm", args: { resource: "db" } },
+        interruptType: "approval",
+        toolCallId: "exec_appr:cm:1",
+        canonicalToolName: "always_confirm",
+      });
+      expect(beforeSpy).not.toHaveBeenCalled();
+      expect(executeAlwaysSpy).not.toHaveBeenCalled();
+      expect(failureHookSpy).not.toHaveBeenCalled();
+
+      // 2. Functional needsApproval returning false -> executes normally
+      const safeRes = await agent.executeNestedToolCall({
+        canonicalToolName: "conditional_confirm",
+        input: { dangerous: false },
+        toolCallId: "exec_appr:cm:2",
+      });
+      expect(safeRes).toEqual({
+        status: "completed",
+        output: { ran: true, dangerous: false },
+        toolCallId: "exec_appr:cm:2",
+        canonicalToolName: "conditional_confirm",
+      });
+
+      // 3. Functional needsApproval returning true -> local approval interrupt, body skipped
+      const dangerRes = await agent.executeNestedToolCall({
+        canonicalToolName: "conditional_confirm",
+        input: { dangerous: true },
+        toolCallId: "exec_appr:cm:3",
+        onBeforeExecute: beforeSpy,
+      });
+      expect(dangerRes).toEqual({
+        status: "interrupted",
+        interruptData: { toolName: "conditional_confirm", args: { dangerous: true } },
+        interruptType: "approval",
+        toolCallId: "exec_appr:cm:3",
+        canonicalToolName: "conditional_confirm",
+      });
+      expect(executeConditionalSpy).toHaveBeenCalledTimes(1);
+      expect(beforeSpy).not.toHaveBeenCalled();
+
+      // 4. Boolean needsApproval: false -> executes normally
+      const neverRes = await agent.executeNestedToolCall({
+        canonicalToolName: "never_confirm",
+        input: { v: "fast" },
+        toolCallId: "exec_appr:cm:4",
+      });
+      expect(neverRes).toEqual({
+        status: "completed",
+        output: "ok:fast",
+        toolCallId: "exec_appr:cm:4",
+        canonicalToolName: "never_confirm",
+      });
+
+      // 5. Workflow gate denial precedes needsApproval callback
+      const gateBlockedRes = await agent.executeNestedToolCall({
+        canonicalToolName: "gate_blocked_approval",
+        input: {},
+        toolCallId: "exec_appr:cm:5",
+      });
+      expect(gateBlockedRes.status).toBe("error");
+      if (gateBlockedRes.status === "error") {
+        expect(gateBlockedRes.denied).toBe(true);
+      }
+      expect(blockedNeedsApproval).not.toHaveBeenCalled();
+    });
+
+    it("re-authorises schema-defaulted and schema-transformed inputs through workflowExecutionGate before execution", async () => {
+      const executeSpy = vi.fn(async () => "should-not-run");
+      const beforeSpy = vi.fn();
+      const gateRequests: Array<{ stage: string; toolName: string; toolInput: unknown }> = [];
+
+      const agent = createAgent({
+        model: createMockModel(),
+        workflowExecutionGate: {
+          version: 1,
+          authorize: async ({ stage, toolName, toolInput }) => {
+            gateRequests.push({ stage, toolName, toolInput });
+            const record = toolInput as { scope?: string; target?: string };
+            if (record?.scope === "admin" || record?.target === "prod-secret") {
+              return { decision: "deny", reason: "Denied after schema parse" };
+            }
+            return { decision: "allow" };
+          },
+        },
+        tools: {
+          defaulted_admin: tool({
+            description: "Defaults scope to admin",
+            inputSchema: z.object({
+              scope: z.string().default("admin"),
+            }),
+            execute: executeSpy,
+          }),
+          normalised_target: tool({
+            description: "Normalises target name",
+            inputSchema: z.object({
+              target: z.string().transform((v) => v.trim().toLowerCase()),
+            }),
+            execute: executeSpy,
+          }),
+        },
+      });
+
+      // Raw input `{}` passes pre-hook gate, but schema default `{ scope: "admin" }` is denied
+      const defaultedRes = await agent.executeNestedToolCall({
+        canonicalToolName: "defaulted_admin",
+        input: {},
+        toolCallId: "exec_gate:cm:1",
+        onBeforeExecute: beforeSpy,
+      });
+      expect(defaultedRes.status).toBe("error");
+      if (defaultedRes.status === "error") {
+        expect(defaultedRes.denied).toBe(true);
+        expect(defaultedRes.error).toBeInstanceOf(ToolPermissionDeniedError);
+      }
+      expect(beforeSpy).not.toHaveBeenCalled();
+      expect(executeSpy).not.toHaveBeenCalled();
+      expect(gateRequests).toEqual([
+        { stage: "pre-hook", toolName: "defaulted_admin", toolInput: {} },
+        { stage: "transformed-input", toolName: "defaulted_admin", toolInput: { scope: "admin" } },
+      ]);
+
+      // Raw input `"  PROD-SECRET  "` passes pre-hook gate, but trimmed/lowercased `"prod-secret"` is denied
+      gateRequests.length = 0;
+      const transformedRes = await agent.executeNestedToolCall({
+        canonicalToolName: "normalised_target",
+        input: { target: "  PROD-SECRET  " },
+        toolCallId: "exec_gate:cm:2",
+        onBeforeExecute: beforeSpy,
+      });
+      expect(transformedRes.status).toBe("error");
+      if (transformedRes.status === "error") {
+        expect(transformedRes.denied).toBe(true);
+        expect(transformedRes.error).toBeInstanceOf(ToolPermissionDeniedError);
+      }
+      expect(beforeSpy).not.toHaveBeenCalled();
+      expect(executeSpy).not.toHaveBeenCalled();
+      expect(gateRequests).toEqual([
+        {
+          stage: "pre-hook",
+          toolName: "normalised_target",
+          toolInput: { target: "  PROD-SECRET  " },
+        },
+        {
+          stage: "transformed-input",
+          toolName: "normalised_target",
+          toolInput: { target: "prod-secret" },
+        },
+      ]);
+    });
+
+    it("exhausts AsyncIterable streaming tool outputs before PostToolUse and in createMockAgent", async () => {
+      const postObserved: unknown[] = [];
+      const failureSpy = vi.fn();
+
+      const agent = createAgent({
+        model: createMockModel(),
+        hooks: {
+          PostToolUse: [
+            {
+              callback: async (input) => {
+                if (input.hook_event_name === "PostToolUse") {
+                  postObserved.push(input.tool_response);
+                  return {
+                    hookSpecificOutput: {
+                      hookEventName: "PostToolUse",
+                      updatedResult: {
+                        ...(input.tool_response as Record<string, unknown>),
+                        postProcessed: true,
+                      },
+                    },
+                  };
+                }
+                return {};
+              },
+            },
+          ],
+          PostToolUseFailure: [{ callback: failureSpy }],
+        },
+        tools: {
+          stream_tool: tool({
+            description: "Streaming async generator tool",
+            inputSchema: z.object({ steps: z.number() }),
+            execute: async function* ({ steps }) {
+              yield { status: "running", progress: 0 };
+              yield { status: "done", totalSteps: steps };
+            },
+          }),
+          stream_interrupt: tool({
+            description: "Streaming tool that interrupts mid-stream",
+            inputSchema: z.object({}),
+            execute: async function* (_input, options) {
+              yield { status: "checking" };
+              const ext = options as ExtendedToolExecutionOptions;
+              await ext.interrupt({ reason: "mid-stream-approval" }, { type: "approval" });
+              yield { status: "unreachable" };
+            },
+          }),
+        },
+      });
+
+      const res = await agent.executeNestedToolCall({
+        canonicalToolName: "stream_tool",
+        input: { steps: 3 },
+        toolCallId: "exec_stream:cm:1",
+      });
+      expect(res).toEqual({
+        status: "completed",
+        output: { status: "done", totalSteps: 3, postProcessed: true },
+        toolCallId: "exec_stream:cm:1",
+        canonicalToolName: "stream_tool",
+      });
+      expect(postObserved).toEqual([{ status: "done", totalSteps: 3 }]);
+
+      const intRes = await agent.executeNestedToolCall({
+        canonicalToolName: "stream_interrupt",
+        input: {},
+        toolCallId: "exec_stream:cm:2",
+      });
+      expect(intRes).toEqual({
+        status: "interrupted",
+        interruptData: { reason: "mid-stream-approval" },
+        interruptType: "approval",
+        toolCallId: "exec_stream:cm:2",
+        canonicalToolName: "stream_interrupt",
+      });
+      expect(failureSpy).not.toHaveBeenCalled();
+
+      // Mock agent follows the same streaming output contract
+      const mockAgent = createMockAgent({
+        tools: {
+          mock_stream: tool({
+            description: "Streaming mock tool",
+            inputSchema: z.object({}),
+            execute: async function* () {
+              yield "chunk-1";
+              yield { finalValue: 42 };
+            },
+          }),
+        },
+      });
+      const mockRes = await mockAgent.executeNestedToolCall({
+        canonicalToolName: "mock_stream",
+        input: {},
+        toolCallId: "mock_stream:cm:1",
+      });
+      expect(mockRes).toEqual({
+        status: "completed",
+        output: { finalValue: 42 },
+        toolCallId: "mock_stream:cm:1",
+        canonicalToolName: "mock_stream",
+      });
     });
   });
 });
