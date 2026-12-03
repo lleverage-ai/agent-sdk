@@ -156,6 +156,31 @@ unchanged. Suggestions are names only; nothing is executed on the model's
 behalf. `suggestNearMissTools(mcpManager, toolName)` exposes the same
 ranking for custom proxies.
 
+## Nested Proxied Tool Execution
+
+When a host tool (such as an interactive code-mode executor) invokes registered
+core, direct, runtime, deferred plugin, or external MCP tools by canonical name,
+use `agent.executeNestedToolCall()` instead of calling `mcpManager.callTool()`
+directly:
+
+```typescript
+const result = await agent.executeNestedToolCall({
+  canonicalToolName: "github__create_issue",
+  input: { title: "Bug report" },
+  toolCallId: `${outerToolCallId}:cm:1`,
+  parentToolCallId: outerToolCallId,
+  signal,
+});
+```
+
+Unlike `call_tool`, `executeNestedToolCall()` runs the full merged tool
+pipeline (workflow gating, `PreToolUse` / `PostToolUse` / `PostToolUseFailure`
+hooks, schema validation, tool-level `needsApproval`, and permission checks)
+with the target's canonical tool name and captures inner `options.interrupt()`
+calls via `CodeModeInnerInterruptSignal` as `{ status: "interrupted", ... }`
+without interrupting the outer turn. Hooks that should only run on outer
+top-level tool calls can opt out via `scope: "outer-only"`.
+
 ## External MCP Servers
 
 External servers are searchable through the same mechanism:

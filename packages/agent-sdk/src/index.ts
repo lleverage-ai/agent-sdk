@@ -60,6 +60,11 @@
 
 // Core agent
 export { createAgent } from "./agent.js";
+export {
+  CodeModeInnerInterruptSignal,
+  type CodeModeInnerInterruptSignalOptions,
+  isCodeModeInnerInterruptSignal,
+} from "./agent/tool-pipeline.js";
 export type {
   WorkflowExecutionGateDecision,
   WorkflowExecutionGateOption,
@@ -327,6 +332,7 @@ export {
   extractRetryDecision,
   extractUpdatedInput,
   extractUpdatedResult,
+  type HookInvocationOptions,
   HookTimeoutError,
   invokeCustomHook,
   invokeMatchingHooks,
@@ -722,6 +728,7 @@ export type {
   BackendFactory,
   CoreToolName,
   CustomHookInput,
+  ExecuteNestedToolCallParams,
   ExtendedToolExecutionOptions,
   FinishReason,
   // Generation types
@@ -765,6 +772,8 @@ export type {
   MCPServerConfig,
   // AI SDK re-exports
   ModelMessage,
+  NestedToolCallBeforeExecuteContext,
+  NestedToolCallResult,
   PartialGenerateResult,
   PendingUserInputCommit,
   PendingUserMessage,
@@ -812,6 +821,9 @@ export type {
   ToolCallWrapperCall,
   ToolErrorTransform,
   ToolExecutionOptions,
+  ToolHookEntry,
+  ToolHookRegistration,
+  ToolHookScope,
   ToolLoadErrorInput,
   ToolRegisteredInput,
   ToolResultPart,

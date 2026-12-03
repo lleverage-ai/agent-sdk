@@ -169,6 +169,17 @@ export class VirtualMCPServer {
   }
 
   /**
+   * Resolve a single AI SDK tool definition by original name.
+   *
+   * @param toolName - Original tool name (without the plugin namespace)
+   * @param streamingContext - Optional streaming context for streaming tool factories
+   * @returns The AI SDK tool definition, or `undefined` if not found
+   */
+  getTool(toolName: string, streamingContext?: StreamingContext): Tool | undefined {
+    return this.resolveTool(toolName, streamingContext);
+  }
+
+  /**
    * Get list of original tool names.
    */
   getToolNames(): string[] {

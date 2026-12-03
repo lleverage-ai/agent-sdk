@@ -1643,6 +1643,24 @@ export interface Agent {
   getActiveTools(): ToolSet;
 
   /**
+   * Execute a single registered tool (core, direct, runtime, deferred plugin,
+   * or MCP tool) through the merged tool pipeline as a nested proxied call.
+   *
+   * Runs workflow gating, merged `PreToolUse` / `PostToolUse` /
+   * `PostToolUseFailure` hooks (skipping hooks with `scope: "outer-only"`),
+   * input schema validation, permission checks, and tool execution with a
+   * nested `interrupt()` implementation that throws
+   * {@link CodeModeInnerInterruptSignal} instead of escaping into the outer
+   * turn loop.
+   *
+   * @param params - Nested tool call parameters
+   * @returns Discriminated union describing completion, inner interrupt, or error
+   * @throws {ValidationError} If `canonicalToolName` or `toolCallId` is empty,
+   *   or if `toolCallId` equals `parentToolCallId`
+   */
+  executeNestedToolCall(params: ExecuteNestedToolCallParams): Promise<NestedToolCallResult>;
+
+  /**
    * Dynamically change the permission mode.
    *
    * Allows switching permission behavior at runtime, useful for
@@ -4017,6 +4035,99 @@ export interface HookOutput {
 }
 
 /**
+ * Context passed to {@link ExecuteNestedToolCallParams.onBeforeExecute}
+ * immediately before the resolved target tool's `execute()` runs.
+ *
+ * @category Tools
+ */
+export type NestedToolCallBeforeExecuteContext = {
+  /** Canonical name of the target tool being invoked. */
+  canonicalToolName: string;
+  /** Distinct inner tool call ID for this invocation. */
+  toolCallId: string;
+  /** Validated (and possibly PreToolUse-transformed) tool input. */
+  input: unknown;
+  /** Optional outer enclosing tool call ID if supplied by the caller. */
+  parentToolCallId?: string;
+};
+
+/**
+ * Parameters for {@link Agent.executeNestedToolCall}.
+ *
+ * @category Tools
+ */
+export type ExecuteNestedToolCallParams = {
+  /**
+   * Canonical name of a registered tool to invoke (core, direct, runtime,
+   * deferred inline plugin, or external MCP tool).
+   */
+  canonicalToolName: string;
+  /** Raw input arguments for the tool. Validated against the tool's schema after PreToolUse hooks. */
+  input: unknown;
+  /**
+   * Distinct tool call ID for this nested invocation (for example
+   * `${executeToolCallId}:cm:${callKey}`). Must be non-empty and distinct
+   * from `parentToolCallId`.
+   */
+  toolCallId: string;
+  /** Optional abort signal propagated through hooks and tool execution. */
+  signal?: AbortSignal;
+  /**
+   * Optional hook invoked right before the target tool executes, after
+   * workflow gating, PreToolUse hooks, input validation, and permission checks pass.
+   */
+  onBeforeExecute?: (context: NestedToolCallBeforeExecuteContext) => void | Promise<void>;
+  /**
+   * Optional ID of the enclosing outer tool call (for example `execute`).
+   * Forwarded into hook callback context alongside `isNestedCall: true`.
+   */
+  parentToolCallId?: string;
+  /**
+   * Optional thread/session identifier forwarded to hook inputs and the workflow gate.
+   * @defaultValue "default"
+   */
+  threadId?: string;
+  /**
+   * Optional request-local streaming context forwarded to deferred streaming
+   * plugin factories and `options.streamingContext`.
+   */
+  streamingContext?: StreamingContext;
+  /** Optional execution telemetry forwarded to hooks and `options.executionTelemetry`. */
+  telemetry?: ExecutionTelemetry;
+  /** Optional conversation messages forwarded to `ToolExecutionOptions.messages`. */
+  messages?: ModelMessage[];
+  /** Optional current model used to build `experimental_context` (defaults to `agent.options.model`). */
+  model?: LanguageModel;
+};
+
+/**
+ * Discriminated union returned by {@link Agent.executeNestedToolCall}.
+ *
+ * @category Tools
+ */
+export type NestedToolCallResult =
+  | {
+      status: "completed";
+      output: unknown;
+      toolCallId: string;
+      canonicalToolName: string;
+    }
+  | {
+      status: "interrupted";
+      interruptData: unknown;
+      interruptType?: string;
+      toolCallId: string;
+      canonicalToolName: string;
+    }
+  | {
+      status: "error";
+      error: unknown;
+      denied?: boolean;
+      toolCallId: string;
+      canonicalToolName: string;
+    };
+
+/**
  * Context passed to hook callbacks.
  * @category Hooks
  */
@@ -4029,7 +4140,32 @@ export interface HookCallbackContext {
 
   /** Current retry attempt (0 = first attempt) */
   retryAttempt?: number;
+
+  /**
+   * `true` when this hook is executing for a nested proxied tool call
+   * dispatched via {@link Agent.executeNestedToolCall}.
+   * Omitted/falsy for outer top-level tool calls.
+   */
+  isNestedCall?: boolean;
+
+  /**
+   * Tool call ID of the enclosing outer tool call (for example `execute`)
+   * when `isNestedCall` is `true` and the caller supplied `parentToolCallId`.
+   */
+  parentToolCallId?: string;
 }
+
+/**
+ * Controls whether a tool lifecycle hook runs on all tool calls or only on
+ * outer top-level tool calls.
+ *
+ * - `"all"` (default): Runs on both top-level and nested proxied tool calls
+ * - `"outer-only"`: Runs only on outer top-level tool calls; skipped for calls
+ *   dispatched through {@link Agent.executeNestedToolCall}
+ *
+ * @category Hooks
+ */
+export type ToolHookScope = "all" | "outer-only";
 
 /**
  * Hook callback function signature.
@@ -4070,6 +4206,13 @@ export interface HookMatcher {
    * @defaultValue 60000 (60 seconds)
    */
   timeout?: number;
+
+  /**
+   * Controls whether this hook runs on both top-level and nested tool calls
+   * (`"all"`, default) or only on outer top-level calls (`"outer-only"`).
+   * @defaultValue "all"
+   */
+  scope?: ToolHookScope;
 }
 
 /**
@@ -4091,6 +4234,13 @@ export interface ToolHookEntry {
    * @defaultValue 60000 (60 seconds)
    */
   timeout?: number;
+
+  /**
+   * Controls whether this hook runs on both top-level and nested tool calls
+   * (`"all"`, default) or only on outer top-level calls (`"outer-only"`).
+   * @defaultValue "all"
+   */
+  scope?: ToolHookScope;
 }
 
 /**

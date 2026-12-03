@@ -7,19 +7,35 @@
  * @packageDocumentation
  */
 
-import type { LanguageModel, LanguageModelUsage, ModelMessage, ToolSet } from "ai";
+import type {
+  LanguageModel,
+  LanguageModelUsage,
+  ModelMessage,
+  ToolExecutionOptions,
+  ToolSet,
+} from "ai";
+import { NoSuchToolError } from "ai";
+import {
+  CodeModeInnerInterruptSignal,
+  isCodeModeInnerInterruptSignal,
+  resolveToolExecuteOutput,
+} from "../agent/tool-pipeline.js";
 import type { BackendProtocol } from "../backend.js";
 import type { AgentState } from "../backends/state.js";
 import { StateBackend } from "../backends/state.js";
+import { ValidationError } from "../errors/index.js";
 import { TaskManager } from "../task-manager.js";
 import type { SkillDefinition } from "../tools/skills.js";
 import type {
   Agent,
   AgentOptions,
+  ExecuteNestedToolCallParams,
   FinishReason,
   GenerateOptions,
   GenerateResult,
   GenerateStep,
+  InterruptFunction,
+  NestedToolCallResult,
   StreamPart,
 } from "../types.js";
 
@@ -557,6 +573,76 @@ export function createMockAgent(options: MockAgentOptions = {}): MockAgent {
 
     getActiveTools() {
       return { ...(options.tools ?? {}) };
+    },
+
+    async executeNestedToolCall(
+      params: ExecuteNestedToolCallParams,
+    ): Promise<NestedToolCallResult> {
+      const { canonicalToolName, toolCallId, parentToolCallId } = params;
+      if (typeof canonicalToolName !== "string" || canonicalToolName.trim().length === 0) {
+        throw new ValidationError("Nested tool call requires a non-empty canonicalToolName");
+      }
+      if (typeof toolCallId !== "string" || toolCallId.trim().length === 0) {
+        throw new ValidationError("Nested tool call requires a non-empty toolCallId");
+      }
+      if (parentToolCallId !== undefined && toolCallId === parentToolCallId) {
+        throw new ValidationError("Nested tool call must not reuse parentToolCallId as toolCallId");
+      }
+
+      const tools = options.tools ?? {};
+      const targetTool = Object.hasOwn(tools, canonicalToolName)
+        ? tools[canonicalToolName]
+        : undefined;
+      if (!targetTool?.execute) {
+        return {
+          status: "error",
+          error: new NoSuchToolError({ toolName: canonicalToolName }),
+          toolCallId,
+          canonicalToolName,
+        };
+      }
+
+      const interrupt: InterruptFunction = async (request, interruptOptions) => {
+        throw new CodeModeInnerInterruptSignal({
+          data: request,
+          toolCallId,
+          canonicalToolName,
+          ...(interruptOptions?.type !== undefined ? { interruptType: interruptOptions.type } : {}),
+        });
+      };
+
+      try {
+        if (params.onBeforeExecute) {
+          await params.onBeforeExecute({
+            canonicalToolName,
+            toolCallId,
+            input: params.input,
+            ...(parentToolCallId !== undefined ? { parentToolCallId } : {}),
+          });
+        }
+        const execOptions: ToolExecutionOptions<unknown> & { interrupt: InterruptFunction } = {
+          toolCallId,
+          messages: params.messages ?? [],
+          context: undefined,
+          ...(params.signal ? { abortSignal: params.signal } : {}),
+          interrupt,
+        };
+        const output = await resolveToolExecuteOutput(
+          targetTool.execute(params.input, execOptions),
+        );
+        return { status: "completed", output, toolCallId, canonicalToolName };
+      } catch (error) {
+        if (isCodeModeInnerInterruptSignal(error)) {
+          return {
+            status: "interrupted",
+            interruptData: error.data,
+            ...(error.interruptType !== undefined ? { interruptType: error.interruptType } : {}),
+            toolCallId: error.toolCallId,
+            canonicalToolName: error.canonicalToolName,
+          };
+        }
+        return { status: "error", error, toolCallId, canonicalToolName };
+      }
     },
 
     setPermissionMode(_mode) {

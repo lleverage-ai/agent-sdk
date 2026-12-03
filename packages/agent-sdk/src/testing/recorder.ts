@@ -337,6 +337,10 @@ export function createRecordingAgent(
       return agent.getActiveTools();
     },
 
+    executeNestedToolCall(params) {
+      return agent.executeNestedToolCall(params);
+    },
+
     setPermissionMode(mode) {
       agent.setPermissionMode(mode);
     },
