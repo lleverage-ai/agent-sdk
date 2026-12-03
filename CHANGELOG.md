@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.0-rc.24] - 2026-12-03
+
+Twenty-fourth release candidate for 1.0.0. Adds `agent.executeNestedToolCall()`
+to execute nested proxied tool calls through the full tool pipeline with typed
+inner interrupt handling (`CodeModeInnerInterruptSignal`) and outer-only hook
+opt-out, plus `.gitignore` hardening for local env and credential files.
+
 ### Added
 
 - `agent.executeNestedToolCall(params)` (LLE-20966): execute a single registered
@@ -31,6 +38,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `NestedToolCallBeforeExecuteContext`, `NestedToolCallResult`,
   `CodeModeInnerInterruptSignalOptions`, `HookInvocationOptions`,
   `ToolHookScope`, `ToolHookEntry`, and `ToolHookRegistration`.
+
+### Security
+
+- Hardened `.gitignore` (LLE-20624, #247) to ignore `.env.*` (while keeping
+  `.env.example` and `.env.*.example`), `*.key`, `credentials.json`,
+  `service-account*.json`, and `.vercel-credentials`.
 
 ## [1.0.0-rc.23] - 2026-11-11
 
