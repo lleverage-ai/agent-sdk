@@ -16,6 +16,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exposed itself; the new floor keeps hosts that also run an MCP HTTP
   server from resolving a vulnerable copy through this package.
 
+## [1.0.0-rc.24] - 2026-12-03
+
+Twenty-fourth release candidate for 1.0.0. Adds `agent.executeNestedToolCall()`
+to execute nested proxied tool calls through the full tool pipeline with typed
+inner interrupt handling (`CodeModeInnerInterruptSignal`) and outer-only hook
+opt-out, plus `.gitignore` hardening for local env and credential files.
+
+### Added
+
+- `agent.executeNestedToolCall(params)` (LLE-20966): execute a single registered
+  core, direct, runtime, deferred plugin, or MCP tool through the merged
+  `tool-pipeline.ts` pipeline with its canonical tool name and a distinct inner
+  `toolCallId`, running workflow gating, merged `PreToolUse` / `PostToolUse` /
+  `PostToolUseFailure` hooks, schema input validation, permission checks, and
+  optional `onBeforeExecute`.
+- `CodeModeInnerInterruptSignal` and `isCodeModeInnerInterruptSignal`: typed
+  flow-control signal thrown by the nested `toolOptions.interrupt(data)`
+  implementation inside `executeNestedToolCall`, caught cleanly as
+  `{ status: "interrupted", interruptData, toolCallId, canonicalToolName }`
+  without firing `PostToolUseFailure` or escaping into the outer turn loop.
+- Outer-only hook opt-out (`ToolHookScope = "all" | "outer-only"` on
+  `HookMatcher`, `ToolHookEntry`, `createToolHook`, and middleware tool hooks)
+  plus nested call metadata (`isNestedCall`, `parentToolCallId`) on
+  `HookCallbackContext`. Hooks without `scope` default to `"all"`.
+- `MCPManager.getTool(qualifiedName, streamingContext)` and
+  `VirtualMCPServer.getTool(toolName, streamingContext)` to resolve registered
+  deferred or loaded tools as AI SDK `Tool` definitions.
+- Exported types `ExecuteNestedToolCallParams`,
+  `NestedToolCallBeforeExecuteContext`, `NestedToolCallResult`,
+  `CodeModeInnerInterruptSignalOptions`, `HookInvocationOptions`,
+  `ToolHookScope`, `ToolHookEntry`, and `ToolHookRegistration`.
+
+### Security
+
+- Hardened `.gitignore` (LLE-20624, #247) to ignore `.env.*` (while keeping
+  `.env.example` and `.env.*.example`), `*.key`, `credentials.json`,
+  `service-account*.json`, and `.vercel-credentials`.
+
 ## [1.0.0-rc.23] - 2026-11-11
 
 Twenty-third release candidate for 1.0.0. A log-mode run can carry tool

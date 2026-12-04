@@ -214,5 +214,11 @@ function formatError(toolName: string, error: unknown): string {
 }
 
 function isInterruptSignalLike(error: unknown): boolean {
-  return error instanceof Error && error.name === "InterruptSignal" && "interrupt" in error;
+  if (!(error instanceof Error)) {
+    return false;
+  }
+  return (
+    (error.name === "InterruptSignal" && "interrupt" in error) ||
+    (error.name === "CodeModeInnerInterruptSignal" && "data" in error)
+  );
 }

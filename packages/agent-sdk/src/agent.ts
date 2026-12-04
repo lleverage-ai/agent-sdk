@@ -85,6 +85,7 @@ import type {
   Agent,
   AgentOptions,
   BackendFactory,
+  ExecuteNestedToolCallParams,
   GenerateOptions,
   GenerateResult,
   GenerateResultComplete,
@@ -783,6 +784,7 @@ export function createAgent(options: AgentOptions): Agent {
     approvalDecisions,
     pendingResponses,
     subagents: allSubagents,
+    createExecutionContext: (model) => createToolExecutionContext(options, model),
   });
 
   /**
@@ -2376,6 +2378,10 @@ export function createAgent(options: AgentOptions): Agent {
 
     getActiveTools() {
       return toolPipeline.getPermissionWrappedTools();
+    },
+
+    executeNestedToolCall(params: ExecuteNestedToolCallParams) {
+      return toolPipeline.executeNestedToolCall(params);
     },
 
     addRuntimeTools(tools: ToolSet) {

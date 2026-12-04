@@ -76,6 +76,22 @@ const stream = await agent.streamRaw(options);
 // checkpointer.
 agent.invalidateCheckpoint(threadId);
 
+// Execute a single registered tool (core, direct, runtime, deferred plugin, or
+// external MCP) through the merged tool pipeline as a nested proxied call.
+const nestedResult = await agent.executeNestedToolCall({
+  canonicalToolName: "tables__create_record",
+  input: { table: "leads" },
+  toolCallId: `${outerToolCallId}:cm:1`,
+  parentToolCallId: outerToolCallId,
+  signal,
+  onBeforeExecute: async ({ canonicalToolName, input }) => {
+    // Runs after workflow gate, PreToolUse hooks, schema validation, and permissions pass
+  },
+});
+// nestedResult:
+//   | { status: "completed"; output: unknown; toolCallId: string; canonicalToolName: string }
+//   | { status: "interrupted"; interruptData: unknown; interruptType?: string; toolCallId: string; canonicalToolName: string }
+//   | { status: "error"; error: unknown; denied?: boolean; toolCallId: string; canonicalToolName: string }
 ```
 
 ### Pending user input between steps
@@ -322,6 +338,20 @@ before the compaction check. It fires on the first load of a thread and again
 after `invalidateCheckpoint(threadId)`. See
 [Persistence](./persistence.md#checkpoint-hooks).
 
+#### Tool Hook Scope & Nested Calls
+
+Tool hooks (`PreToolUse`, `PostToolUse`, `PostToolUseFailure`) default to
+`scope: "all"`, running on both top-level model calls and nested proxied calls
+dispatched via `agent.executeNestedToolCall()`. Set `scope: "outer-only"` on a
+`HookMatcher`, `ToolHookEntry`, `createToolHook(cb, { scope: "outer-only" })`,
+or middleware tool hook when a hook should only run on outer top-level calls
+(for example outer output capping or outer execution markers). Hooks that run
+during nested calls receive `context.isNestedCall === true` and
+`context.parentToolCallId` when supplied. Inner tool calls to
+`options.interrupt(data)` throw `CodeModeInnerInterruptSignal`, which
+`executeNestedToolCall()` catches into `{ status: "interrupted", ... }` without
+firing `PostToolUseFailure` or escaping into the outer turn loop.
+
 ### Per-call wrapper
 
 `wrapToolCall(call, run)` wraps every tool call outside the hooks. The SDK calls
@@ -353,8 +383,12 @@ reason and the call never starts, with or without a workflow gate.
 Rethrow what `run()` rejects with, so interrupts (`InterruptSignal`) still end
 the step and `transformToolError` still applies; a `finally` in the wrapper
 runs for every call, interrupted or not. It applies to the tools every
-generation mode hands the AI SDK, not to `getActiveTools()` or direct calls,
-and subagents don't inherit it.
+generation mode hands the AI SDK and to independent `executeNestedToolCall()`
+invocations, not to `getActiveTools()` or direct calls, and subagents don't
+inherit it. When a nested call runs from inside an outer call that already holds
+the same `wrapToolCall` instance, the SDK executes the descendant under its
+ancestor's ownership without re-entering the wrapper so serialising queues do
+not deadlock.
 
 ## Checkpointing
 

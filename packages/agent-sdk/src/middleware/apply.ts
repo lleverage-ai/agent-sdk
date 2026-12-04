@@ -247,8 +247,11 @@ function mergeToolHooks(
   const result = [...normalizedExisting];
 
   for (const incomingMatcher of normalizedIncoming) {
-    // Look for existing matcher with same pattern
-    const existingIndex = result.findIndex((m) => m.matcher === incomingMatcher.matcher);
+    // Look for existing matcher with same pattern and compatible scope
+    const incomingScope = incomingMatcher.scope ?? "all";
+    const existingIndex = result.findIndex(
+      (m) => m.matcher === incomingMatcher.matcher && (m.scope ?? "all") === incomingScope,
+    );
 
     if (existingIndex >= 0) {
       // Merge hooks into existing matcher
@@ -278,6 +281,7 @@ function normalizeToolHooks(matchers: ToolHookRegistration[] | undefined): HookM
           matcher: matcher.matcher,
           hooks: [matcher.callback],
           timeout: matcher.timeout,
+          ...(matcher.scope !== undefined ? { scope: matcher.scope } : {}),
         },
   );
 }

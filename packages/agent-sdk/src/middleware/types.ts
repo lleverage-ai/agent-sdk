@@ -8,7 +8,7 @@
  * @packageDocumentation
  */
 
-import type { HookCallback, HookRegistration } from "../types.js";
+import type { HookCallback, HookRegistration, ToolHookScope } from "../types.js";
 
 /**
  * Context provided to middleware for registering hooks.
@@ -54,8 +54,9 @@ export interface MiddlewareContext {
    *
    * @param callback - The hook callback to invoke
    * @param matcher - Optional regex pattern to match tool names (e.g., "Write|Edit")
+   * @param options - Optional hook registration options (e.g., `scope: "outer-only"`)
    */
-  onPreToolUse(callback: HookCallback, matcher?: string): void;
+  onPreToolUse(callback: HookCallback, matcher?: string, options?: { scope?: ToolHookScope }): void;
 
   /**
    * Register a PostToolUse hook.
@@ -63,8 +64,13 @@ export interface MiddlewareContext {
    *
    * @param callback - The hook callback to invoke
    * @param matcher - Optional regex pattern to match tool names
+   * @param options - Optional hook registration options (e.g., `scope: "outer-only"`)
    */
-  onPostToolUse(callback: HookCallback, matcher?: string): void;
+  onPostToolUse(
+    callback: HookCallback,
+    matcher?: string,
+    options?: { scope?: ToolHookScope },
+  ): void;
 
   /**
    * Register a PostToolUseFailure hook.
@@ -72,8 +78,13 @@ export interface MiddlewareContext {
    *
    * @param callback - The hook callback to invoke
    * @param matcher - Optional regex pattern to match tool names
+   * @param options - Optional hook registration options (e.g., `scope: "outer-only"`)
    */
-  onPostToolUseFailure(callback: HookCallback, matcher?: string): void;
+  onPostToolUseFailure(
+    callback: HookCallback,
+    matcher?: string,
+    options?: { scope?: ToolHookScope },
+  ): void;
 
   /**
    * Register a PreCompact hook.

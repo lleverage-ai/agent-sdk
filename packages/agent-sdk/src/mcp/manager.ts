@@ -905,6 +905,61 @@ export class MCPManager {
   }
 
   /**
+   * Resolve a single registered tool (loaded or deferred) by its qualified name.
+   *
+   * Covers inline plugin tools (`<plugin>__<tool>`), streaming plugin factories,
+   * and external MCP server tools (`mcp__<server>__<tool>`). Unlike
+   * {@link getToolSet}, this does not require the tool to be loaded into the
+   * active model tool set.
+   *
+   * @param qualifiedName - Qualified tool name
+   * @param streamingContext - Optional request-local streaming context for live factory tools
+   * @returns The AI SDK tool definition, or `undefined` if not registered
+   */
+  getTool(qualifiedName: string, streamingContext?: StreamingContext | null): Tool | undefined {
+    const mcpTool = isMcpToolName(qualifiedName);
+    const parts = qualifiedName.split("__");
+    if ((mcpTool && parts.length < 3) || (!mcpTool && parts.length < 2)) {
+      return undefined;
+    }
+
+    // Try to find a matching source by progressively shifting separators from
+    // the right. This supports source and tool names that themselves contain "__".
+    const sourceStart = mcpTool ? 1 : 0;
+    const minSourceEnd = mcpTool ? 2 : 1;
+
+    for (let i = parts.length - 1; i >= minSourceEnd; i--) {
+      const sourceName = parts.slice(sourceStart, i).join("__");
+      const toolName = parts.slice(i).join("__");
+
+      if (!mcpTool) {
+        const virtualServer = this.virtualServers.get(sourceName);
+        if (virtualServer?.hasTool(toolName)) {
+          const factory = this.streamingFactories.get(sourceName);
+          if (factory) {
+            const liveTools = factory(streamingContext ?? { writer: null });
+            if (Object.hasOwn(liveTools, toolName)) {
+              return liveTools[toolName];
+            }
+          }
+          return virtualServer.getTool(toolName, streamingContext ?? undefined);
+        }
+        continue;
+      }
+
+      const externalClient = this.externalClients.get(sourceName);
+      if (externalClient) {
+        const metadata = externalClient.tools.find((t) => t.name === qualifiedName);
+        if (metadata) {
+          return this.createExternalTool(sourceName, metadata);
+        }
+      }
+    }
+
+    return undefined;
+  }
+
+  /**
    * Get AI SDK compatible ToolSet.
    *
    * Only returns tools that have been loaded (either via autoLoad or explicit loadTools call).
